@@ -32,32 +32,107 @@ A production-grade, dual-layer open-source mechatronics framework:
 │   ├── high-detail-3d-scanner/  # Reference 3D Scanner Application (Firmware & Tests)
 │   └── minimal-template/        # 15-minute cloner template for custom rigs
 ├── host-sdk/
-│   ├── python/                  # Python SDK & CLI tool (`mc-cli`)
+│   ├── python/                  # Python SDK & CLI tool (`mc_cli.py`)
 │   └── web-dashboard/           # Web UI with Three.js 3D viewpoint visualizer
-└── docs/                        # Architecture, BOM, Cloner Guide, Workflow
+├── docs/                        # Architecture, BOM, Cloner Guide, Workflow
+├── launch_dashboard.bat         # 1-Click launcher for Web Dashboard (Port 8000)
+└── run_simulation_demo.bat      # 1-Click 56-pose 3D scan simulator demo
 ```
 
 ---
 
-## 🚀 Quick Start
+## 🎮 Hướng Dẫn Sử Dụng & Chạy Mô Phỏng (User & Simulation Guide)
 
-### 1. Build and Run Tests on PC (No Hardware Needed)
+Hệ thống cho phép bạn điều khiển thiết bị thực tế (qua ESP32-S3) hoặc **mô phỏng 100% trên máy tính (PC Simulation)** mà không cần kết nối phần cứng.
+
+### Cách 1: Sử Dụng Web Dashboard 3D (Trực quan trên trình duyệt)
+
+1. **Khởi động**:
+   * Nhấp đúp vào file [`launch_dashboard.bat`](launch_dashboard.bat) (hoặc mở trực tiếp [`host-sdk/web-dashboard/index.html`](host-sdk/web-dashboard/index.html) trên trình duyệt).
+   * Tự động mở giao diện tại `http://localhost:8000/host-sdk/web-dashboard/index.html`.
+2. **Mô phỏng (Simulation Mode)**:
+   * Chọn kết nối `Mock (Simulator)` và bấm **Connect** $\rightarrow$ Trạng thái chuyển sang `Connected (Simulated)`.
+   * **3D Visualizer**: Dùng chuột xoay, zoom mô hình 3D bàn xoay và các điểm góc chụp Fibonacci.
+   * **Manual Jog**: Bấm các nút để xoay bàn xoay (A), gimbal (B), hoặc trục cữ nét (Z).
+   * **Start Automated Scan**: Nhập số góc chụp (ví dụ `56` hoặc `120`), thời gian chờ chống rung `Settle Delay` (ví dụ `150 ms`), sau đó bấm **Start Automated Scan** để quan sát chu trình quét tự động.
+   * **Export Poses**: Tải về file `poses.ply` để mở trực tiếp trong MeshLab.
+   * **E-STOP**: Nút đỏ dừng khẩn cấp tức thời $(<10\,\mu\text{s})$.
+
+---
+
+### Cách 2: Chạy Demo Mô Phỏng Quét 56 Góc Chụp 1-Click
+
+Nhấp đúp chuột vào file [`run_simulation_demo.bat`](run_simulation_demo.bat) (hoặc chạy qua dòng lệnh):
+```powershell
+.\run_simulation_demo.bat
+```
+Lệnh này sẽ mô phỏng quét 56 điểm Fibonacci Sphere và xuất ngay các file photogrammetry vào thư mục `scan_demo_output/`:
+* `camera_frustums.ply`: Mở trực tiếp trong **MeshLab**.
+* `cameras.txt` & `images.txt`: Dữ liệu góc chụp Quaternion cho **COLMAP**.
+* `rc_poses.csv`: Dữ liệu cho **RealityCapture**.
+* `poses.json`: Metadata chi tiết.
+
+---
+
+### Cách 3: Điều Khiển Bằng Dòng Lệnh Python CLI (`mc_cli.py`)
+
+Công cụ dòng lệnh cho phép điều khiển linh hoạt qua script hoặc terminal:
+
+```powershell
+# 1. Kiểm tra trạng thái máy (Mô phỏng)
+python host-sdk/python/cli/mc_cli.py --mock status
+
+# 2. Về gốc tọa độ (Homing)
+python host-sdk/python/cli/mc_cli.py --mock home
+
+# 3. Nhích thử motor (Jog trục)
+python host-sdk/python/cli/mc_cli.py --mock jog --axis A --dist 45.0
+python host-sdk/python/cli/mc_cli.py --mock jog --axis B --dist 30.0
+
+# 4. Chạy chu trình quét 3D tự động và xuất file
+python host-sdk/python/cli/mc_cli.py --mock scan --poses 56 --settle-ms 150 --out-dir build/scan_output
+```
+
+*Khi kết nối với phần cứng ESP32-S3 thực tế*: Chỉ cần thay cờ `--mock` bằng cổng COM tương ứng (ví dụ `--port COM3`).
+
+---
+
+### Cách 4: Chạy Mô Phỏng Firmware C++ Lõi (`high_detail_3d_scanner.exe`)
+
+Bản thực thi C++ chạy trên PC kiểm thử chính xác 100% logic ngắt ISR, bộ sinh xung S-Curve và FSM chụp ảnh:
+```powershell
+.\build\apps\high-detail-3d-scanner\high_detail_3d_scanner.exe
+```
+
+---
+
+## 🔍 Cách Mở Kết Quả Trong MeshLab & COLMAP
+
+### 1. Xem vị trí camera trong MeshLab:
+* Mở **MeshLab** $\rightarrow$ `File` $\rightarrow$ `Import Mesh...`.
+* Chọn file `camera_frustums.ply` (nằm trong `build/demo_56_scan/` hoặc `scan_demo_output/`).
+* MeshLab sẽ hiển thị toàn bộ 56 camera 3D hình chóp nón hướng chuẩn xác vào tâm vật thể.
+
+### 2. Dựng hình với COLMAP:
+* Đặt ảnh chụp vào thư mục `images/`.
+* Nạp `cameras.txt` và `images.txt` vào COLMAP để cố định góc chụp $\rightarrow$ Chạy `colmap dense_stereo` và `dense_fuser` để ra đám mây điểm `fused.ply`.
+* Trong MeshLab: Mở `fused.ply` $\rightarrow$ Chọn `Filters` $\rightarrow$ `Remeshing` $\rightarrow$ `Surface Reconstruction: Screened Poisson` để xuất ra file 3D mesh hoàn chỉnh (`.obj`).
+
+---
+
+## 🛠️ Build & Test Toàn Diện (Developer Verification)
+
 ```bash
-# Configure and build with CMake
+# 1. Build C++ Framework & Applications
 cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 
-# Execute all 7 CTest suites (100% Pass)
+# 2. Chạy toàn bộ 7 CTest Suites (100% Pass)
 ctest --test-dir build --output-on-failure
-```
 
-### 2. Run the Python Host SDK Tests
-```bash
+# 3. Chạy kiểm thử Python SDK (100% Pass)
 python host-sdk/tests/test_sdk.py
 ```
-
-### 3. Launch the Web Dashboard
-Open [`host-sdk/web-dashboard/index.html`](host-sdk/web-dashboard/index.html) in any modern web browser to interact with the 3D Fibonacci viewpoint preview, jog axes, and simulate scan routines.
 
 ---
 
