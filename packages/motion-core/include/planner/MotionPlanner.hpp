@@ -95,6 +95,17 @@ public:
     bool homeAll();
 
     /**
+     * @brief Begin sequential homing across the specified list of axes.
+     */
+    bool homeAxes(const std::vector<uint8_t>& axes);
+
+    /**
+     * @brief Enable or disable software travel limit enforcement in queueCommand().
+     */
+    void setSoftLimitsEnabled(bool enabled) { m_soft_limits_enabled = enabled; }
+    bool areSoftLimitsEnabled() const { return m_soft_limits_enabled; }
+
+    /**
      * @brief Highest priority Emergency Stop: immediately halts step generator,
      * disables drivers, empties queue, and enters ESTOP_LOCKED state.
      */
@@ -159,7 +170,10 @@ private:
     uint32_t m_timer_freq_hz{100000};
 
     std::array<AxisConfig, MAX_AXES> m_axes{};
+    std::array<bool, MAX_AXES> m_axis_configured{};
     std::array<float, MAX_AXES> m_current_pos{};
+    std::array<float, MAX_AXES> m_planned_pos{};
+    bool m_soft_limits_enabled{true};
 
     RingBuffer<MotionCommand, QUEUE_CAPACITY> m_queue;
     std::vector<MotionCommand> m_active_subcommands;

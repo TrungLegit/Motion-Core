@@ -6,6 +6,8 @@ namespace motion_core {
 
 MotionPlanner::MotionPlanner() {
     m_current_pos.fill(0.0f);
+    m_planned_pos.fill(0.0f);
+    m_axis_configured.fill(false);
     // Initialize default axis parameters
     for (uint8_t i = 0; i < MAX_AXES; ++i) {
         m_axes[i].axis_id = i;
@@ -77,6 +79,7 @@ void MotionPlanner::init(IDriverHAL* driver_hal,
 void MotionPlanner::configureAxis(const AxisConfig& config) {
     if (config.axis_id < MAX_AXES) {
         m_axes[config.axis_id] = config;
+        m_axis_configured[config.axis_id] = true;
         m_backlash.setBacklash(config.axis_id, config.backlash_mm);
     }
 }
@@ -90,7 +93,31 @@ bool MotionPlanner::queueCommand(const MotionCommand& cmd) {
     if (m_estop_active) {
         return false;
     }
-    return m_queue.push(cmd);
+
+    std::array<float, MAX_AXES> next_planned = m_planned_pos;
+    if (!cmd.is_backlash_premove &&
+        (cmd.type == MotionType::MOVE_ABS || cmd.type == MotionType::MOVE_REL || cmd.type == MotionType::JOG)) {
+        for (uint8_t i = 0; i < MAX_AXES; ++i) {
+            if (!cmd.axis_mask[i]) {
+                continue;
+            }
+            const float target = (cmd.type == MotionType::MOVE_ABS)
+                                     ? cmd.targets[i]
+                                     : (m_planned_pos[i] + cmd.targets[i]);
+            if (m_soft_limits_enabled && m_axes[i].travel_max_mm > m_axes[i].travel_min_mm) {
+                if (target < m_axes[i].travel_min_mm - 1e-4f || target > m_axes[i].travel_max_mm + 1e-4f) {
+                    return false;
+                }
+            }
+            next_planned[i] = target;
+        }
+    }
+
+    if (!m_queue.push(cmd)) {
+        return false;
+    }
+    m_planned_pos = next_planned;
+    return true;
 }
 
 bool MotionPlanner::moveTo(const std::array<float, MAX_AXES>& targets,
@@ -150,8 +177,24 @@ bool MotionPlanner::home(uint8_t axis) {
 
 bool MotionPlanner::homeAll() {
     if (m_estop_active) return false;
-    std::vector<uint8_t> all_axes = {0, 1, 2, 3};
-    return m_homing.startHomingSequence(all_axes);
+    std::vector<uint8_t> axes_to_home;
+    for (uint8_t i = 0; i < MAX_AXES; ++i) {
+        if (m_axis_configured[i]) {
+            axes_to_home.push_back(i);
+        }
+    }
+    if (axes_to_home.empty()) {
+        axes_to_home = {0, 1, 2, 3};
+    }
+    return m_homing.startHomingSequence(axes_to_home);
+}
+
+bool MotionPlanner::homeAxes(const std::vector<uint8_t>& axes) {
+    if (m_estop_active || axes.empty()) return false;
+    for (uint8_t ax : axes) {
+        if (ax >= MAX_AXES) return false;
+    }
+    return m_homing.startHomingSequence(axes);
 }
 
 void MotionPlanner::emergencyStop() {
@@ -161,6 +204,7 @@ void MotionPlanner::emergencyStop() {
     m_queue.clear();
     m_active_subcommands.clear();
     m_is_executing_command = false;
+    m_planned_pos = m_current_pos;
 
     if (m_driver_hal) {
         for (uint8_t i = 0; i < MAX_AXES; ++i) {
@@ -197,6 +241,7 @@ MotionStatus MotionPlanner::getStatus() const {
 void MotionPlanner::setPosition(uint8_t axis, float position) {
     if (axis < MAX_AXES) {
         m_current_pos[axis] = position;
+        m_planned_pos[axis] = position;
         const int32_t steps = static_cast<int32_t>(std::round(position * m_axes[axis].steps_per_mm));
         m_step_gen.setPosition(axis, steps);
     }

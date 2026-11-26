@@ -59,19 +59,19 @@ constexpr uint8_t SYNC_BYTE = 0x05;
 constexpr uint8_t MASTER_ADDR = 0xFF;
 
 /**
- * @brief Calculate TMC2209 CRC8 checksum (polynomial: x^8 + x^2 + x + 1 = 0x07)
+ * @brief Calculate TMC2209 CRC8 checksum (polynomial: x^8 + x^2 + x + 1 = 0x07, LSB-first per datasheet)
  */
 inline uint8_t calculateCRC8(const uint8_t* data, size_t length) {
     uint8_t crc = 0;
     for (size_t i = 0; i < length; ++i) {
         uint8_t current_byte = data[i];
         for (int j = 0; j < 8; ++j) {
-            if ((crc >> 7) ^ (current_byte >> 7)) {
+            if ((crc >> 7) ^ (current_byte & 0x01)) {
                 crc = static_cast<uint8_t>((crc << 1) ^ 0x07);
             } else {
                 crc = static_cast<uint8_t>(crc << 1);
             }
-            current_byte = static_cast<uint8_t>(current_byte << 1);
+            current_byte >>= 1;
         }
     }
     return crc;

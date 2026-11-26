@@ -126,11 +126,27 @@ class TestPoseExporter(unittest.TestCase):
 class TestScannerController(unittest.TestCase):
     def test_automated_scan_mock(self):
         scanner = ScannerController()
+        self.assertAlmostEqual(scanner.exporter.default_radius_m, 0.15, places=4)
         scanner.connect(mock=True)
         try:
             poses = scanner.run_scan(n_poses=8, settle_ms=10)
             self.assertEqual(len(poses), 8)
             self.assertEqual(len(scanner.exporter.poses), 8)
+        finally:
+            scanner.disconnect()
+
+    def test_custom_kinematics_scaling(self):
+        scanner = ScannerController(scan_radius_mm=200.0, steps_per_deg_a=50.0, steps_per_deg_b=40.0, steps_per_mm_z=800.0)
+        self.assertAlmostEqual(scanner.exporter.default_radius_m, 0.20, places=4)
+        scanner.connect(mock=True)
+        try:
+            poses = scanner.run_scan(
+                poses=[{"azimuth_deg": 10.0, "elevation_deg": 20.0, "focus_z_mm": 1.5}],
+                settle_ms=1,
+            )
+            self.assertEqual(poses[0].motor_steps_abs["A"], 500)
+            self.assertEqual(poses[0].motor_steps_abs["B"], 800)
+            self.assertEqual(poses[0].motor_steps_abs["Z"], 1200)
         finally:
             scanner.disconnect()
 

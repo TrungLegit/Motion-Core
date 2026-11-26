@@ -141,7 +141,7 @@ class PoseExporter:
     Collects scan poses and exports to MeshLab .ply, COLMAP, and RealityCapture formats.
     """
 
-    def __init__(self, default_radius_m: float = 0.20):
+    def __init__(self, default_radius_m: float = 0.15):
         self.default_radius_m = default_radius_m
         self.poses: List[ScanPose] = []
 

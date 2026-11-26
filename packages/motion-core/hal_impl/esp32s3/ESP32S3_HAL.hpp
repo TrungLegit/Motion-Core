@@ -126,6 +126,7 @@ private:
     bool initUart();
     bool tmcWrite(uint8_t slave_addr, uint8_t reg, uint32_t value);
     bool tmcRead(uint8_t slave_addr, uint8_t reg, uint32_t& value);
+    static void gpioIsrThunk(void* arg);
 
     AxisPins axis_pins_[MAX_AXES];
     UartPins uart_pins_;
@@ -133,6 +134,9 @@ private:
     EndstopDebouncer debouncers_[MAX_AXES];
     EndstopCallback endstop_callbacks_[MAX_AXES];
     DriverConfig driver_configs_[MAX_AXES];
+    uint32_t ihold_irun_cache_[MAX_AXES];
+    GpioInterruptCallback gpio_isr_callbacks_[64];
+    bool isr_service_installed_ = false;
 
     mutable std::mutex mutex_;
     bool initialized_ = false;

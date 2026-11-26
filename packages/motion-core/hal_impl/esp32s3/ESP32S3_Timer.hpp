@@ -6,6 +6,12 @@
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
 #include "rom/ets_sys.h"
+#if __has_include("driver/gptimer.h")
+#include "driver/gptimer.h"
+#define MOTION_CORE_HAS_GPTIMER 1
+#else
+#define MOTION_CORE_HAS_GPTIMER 0
+#endif
 #include <unordered_map>
 #include <mutex>
 #include <memory>
@@ -14,15 +20,22 @@ namespace motion_core {
 namespace esp32s3 {
 
 struct EspTimerEntry {
-    TimerHandle handle;
-    esp_timer_handle_t esp_timer;
+    TimerHandle handle{INVALID_TIMER_HANDLE};
+    esp_timer_handle_t esp_timer{nullptr};
+#if MOTION_CORE_HAS_GPTIMER
+    gptimer_handle_t gptimer{nullptr};
+#endif
     TimerCallback callback;
-    bool is_periodic;
+    bool is_periodic{false};
+    bool is_gptimer{false};
+    bool active{false};
+    uint32_t period_us{0};
 };
 
 /**
  * @brief High-resolution timer HAL for ESP32-S3 (Xtensa Dual-Core 240MHz).
- * Backed by ESP-IDF esp_timer (64-bit microsecond hardware-backed timer).
+ * Uses ESP-IDF v5 hardware GPTimer (1 MHz / 1 us resolution) for periodic step ISR
+ * generation when available, and esp_timer for one-shot timers / fallback.
  */
 class ESP32S3_Timer : public ITimerHAL {
 public:
@@ -30,10 +43,8 @@ public:
     virtual ~ESP32S3_Timer() {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& [h, entry] : timers_) {
-            if (entry.esp_timer) {
-                esp_timer_stop(entry.esp_timer);
-                esp_timer_delete(entry.esp_timer);
-            }
+            (void)h;
+            destroyEntry(*entry);
         }
         timers_.clear();
     }
@@ -60,10 +71,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = timers_.find(handle);
         if (it != timers_.end()) {
-            if (it->second.esp_timer) {
-                esp_timer_stop(it->second.esp_timer);
-                esp_timer_delete(it->second.esp_timer);
-            }
+            destroyEntry(*it->second);
             timers_.erase(it);
             return true;
         }
@@ -71,12 +79,44 @@ public:
     }
 
     bool setTimerPeriod(TimerHandle handle, uint32_t period_us) override {
+        if (period_us == 0) return false;
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = timers_.find(handle);
-        if (it != timers_.end() && it->second.is_periodic && it->second.esp_timer) {
-            esp_timer_stop(it->second.esp_timer);
-            esp_err_t err = esp_timer_start_periodic(it->second.esp_timer, period_us);
-            return (err == ESP_OK);
+        if (it == timers_.end() || !it->second->is_periodic) {
+            return false;
+        }
+
+        auto& entry = *it->second;
+#if MOTION_CORE_HAS_GPTIMER
+        if (entry.is_gptimer && entry.gptimer) {
+            if (entry.active) {
+                gptimer_stop(entry.gptimer);
+                entry.active = false;
+            }
+            gptimer_set_raw_count(entry.gptimer, 0);
+            gptimer_alarm_config_t alarm_cfg = {};
+            alarm_cfg.reload_count = 0;
+            alarm_cfg.alarm_count = period_us;
+            alarm_cfg.flags.auto_reload_on_alarm = true;
+            if (gptimer_set_alarm_action(entry.gptimer, &alarm_cfg) != ESP_OK) {
+                return false;
+            }
+            if (gptimer_start(entry.gptimer) != ESP_OK) {
+                return false;
+            }
+            entry.period_us = period_us;
+            entry.active = true;
+            return true;
+        }
+#endif
+        if (entry.esp_timer) {
+            esp_timer_stop(entry.esp_timer);
+            esp_err_t err = esp_timer_start_periodic(entry.esp_timer, period_us);
+            if (err == ESP_OK) {
+                entry.period_us = period_us;
+                entry.active = true;
+                return true;
+            }
         }
         return false;
     }
@@ -84,8 +124,17 @@ public:
     bool isTimerActive(TimerHandle handle) const override {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = timers_.find(handle);
-        if (it != timers_.end() && it->second.esp_timer) {
-            return esp_timer_is_active(it->second.esp_timer);
+        if (it == timers_.end()) {
+            return false;
+        }
+        const auto& entry = *it->second;
+#if MOTION_CORE_HAS_GPTIMER
+        if (entry.is_gptimer) {
+            return entry.active;
+        }
+#endif
+        if (entry.esp_timer) {
+            return esp_timer_is_active(entry.esp_timer);
         }
         return false;
     }
@@ -102,45 +151,111 @@ private:
         }
     }
 
+#if MOTION_CORE_HAS_GPTIMER
+    static bool gptimerAlarmThunk(gptimer_handle_t /*timer*/,
+                                  const gptimer_alarm_event_data_t* /*edata*/,
+                                  void* user_ctx) {
+        auto* entry = static_cast<EspTimerEntry*>(user_ctx);
+        if (entry && entry->callback) {
+            entry->callback();
+        }
+        return false;
+    }
+#endif
+
+    static void destroyEntry(EspTimerEntry& entry) {
+#if MOTION_CORE_HAS_GPTIMER
+        if (entry.is_gptimer && entry.gptimer) {
+            if (entry.active) {
+                gptimer_stop(entry.gptimer);
+                entry.active = false;
+            }
+            gptimer_disable(entry.gptimer);
+            gptimer_del_timer(entry.gptimer);
+            entry.gptimer = nullptr;
+        }
+#endif
+        if (entry.esp_timer) {
+            esp_timer_stop(entry.esp_timer);
+            esp_timer_delete(entry.esp_timer);
+            entry.esp_timer = nullptr;
+            entry.active = false;
+        }
+    }
+
     TimerHandle allocateTimer(uint32_t time_us, TimerCallback cb, bool periodic) {
         std::lock_guard<std::mutex> lock(mutex_);
         TimerHandle handle = next_handle_++;
 
-        auto& entry = timers_[handle];
-        entry.handle = handle;
-        entry.callback = cb;
-        entry.is_periodic = periodic;
+        auto entry = std::make_unique<EspTimerEntry>();
+        entry->handle = handle;
+        entry->callback = std::move(cb);
+        entry->is_periodic = periodic;
+        entry->period_us = time_us;
+
+#if MOTION_CORE_HAS_GPTIMER
+        if (periodic) {
+            gptimer_config_t timer_cfg = {};
+            timer_cfg.clk_src = GPTIMER_CLK_SRC_DEFAULT;
+            timer_cfg.direction = GPTIMER_COUNT_UP;
+            timer_cfg.resolution_hz = 1000000; // 1 MHz = 1 us per tick
+
+            if (gptimer_new_timer(&timer_cfg, &entry->gptimer) == ESP_OK) {
+                gptimer_event_callbacks_t cbs = {};
+                cbs.on_alarm = &ESP32S3_Timer::gptimerAlarmThunk;
+
+                if (gptimer_register_event_callbacks(entry->gptimer, &cbs, entry.get()) == ESP_OK &&
+                    gptimer_enable(entry->gptimer) == ESP_OK) {
+                    gptimer_alarm_config_t alarm_cfg = {};
+                    alarm_cfg.reload_count = 0;
+                    alarm_cfg.alarm_count = time_us;
+                    alarm_cfg.flags.auto_reload_on_alarm = true;
+
+                    if (gptimer_set_alarm_action(entry->gptimer, &alarm_cfg) == ESP_OK &&
+                        gptimer_start(entry->gptimer) == ESP_OK) {
+                        entry->is_gptimer = true;
+                        entry->active = true;
+                        timers_[handle] = std::move(entry);
+                        return handle;
+                    }
+                    gptimer_disable(entry->gptimer);
+                }
+                gptimer_del_timer(entry->gptimer);
+                entry->gptimer = nullptr;
+            }
+        }
+#endif
 
         esp_timer_create_args_t args = {};
         args.callback = &ESP32S3_Timer::espTimerCallbackThunk;
-        args.arg = &entry;
+        args.arg = entry.get();
         args.dispatch_method = ESP_TIMER_TASK;
         args.name = "motion_timer";
 
-        esp_err_t err = esp_timer_create(&args, &entry.esp_timer);
+        esp_err_t err = esp_timer_create(&args, &entry->esp_timer);
         if (err != ESP_OK) {
-            timers_.erase(handle);
             return INVALID_TIMER_HANDLE;
         }
 
         if (periodic) {
-            err = esp_timer_start_periodic(entry.esp_timer, time_us);
+            err = esp_timer_start_periodic(entry->esp_timer, time_us);
         } else {
-            err = esp_timer_start_once(entry.esp_timer, time_us);
+            err = esp_timer_start_once(entry->esp_timer, time_us);
         }
 
         if (err != ESP_OK) {
-            esp_timer_delete(entry.esp_timer);
-            timers_.erase(handle);
+            esp_timer_delete(entry->esp_timer);
             return INVALID_TIMER_HANDLE;
         }
 
+        entry->active = true;
+        timers_[handle] = std::move(entry);
         return handle;
     }
 
     mutable std::mutex mutex_;
     TimerHandle next_handle_ = 1;
-    std::unordered_map<TimerHandle, EspTimerEntry> timers_;
+    std::unordered_map<TimerHandle, std::unique_ptr<EspTimerEntry>> timers_;
 };
 
 } // namespace esp32s3

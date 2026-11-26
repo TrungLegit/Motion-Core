@@ -1,5 +1,6 @@
 #include "planner/MotionPlanner.hpp"
 #include "planner/RingBuffer.hpp"
+#include "hal/TMC2209Registers.hpp"
 #include "hal_impl/mock/MockHAL.hpp"
 #include <iostream>
 #include <cmath>
@@ -267,6 +268,131 @@ bool test_planner_3axis_scanner_path() {
     return true;
 }
 
+// 6. TMC2209 LSB-first CRC8 verification
+bool test_tmc2209_crc8_lsb_first() {
+    std::cout << "[TEST] TMC2209 LSB-first CRC8 calculation...\n";
+
+    // TMC2209 datasheet read datagram [0x05, 0x00, 0x00] -> CRC8 = 0x48
+    const uint8_t read_req[3] = {0x05, 0x00, 0x00};
+    TEST_ASSERT(tmc2209::calculateCRC8(read_req, 3) == 0x48, "Read GCONF datagram CRC8 must be 0x48");
+
+    // 7-byte write datagram CRC8 must be deterministic and non-trivial
+    const uint8_t write_req[7] = {0x05, 0x00, 0x80, 0x00, 0x00, 0x00, 0xC0};
+    uint8_t crc_w = tmc2209::calculateCRC8(write_req, 7);
+    TEST_ASSERT(crc_w != 0x00, "Write datagram CRC8 computed");
+    TEST_ASSERT(crc_w == tmc2209::calculateCRC8(write_req, 7), "CRC8 is deterministic");
+
+    return true;
+}
+
+// 7. Software travel limit enforcement in MotionPlanner
+bool test_planner_soft_limits() {
+    std::cout << "[TEST] MotionPlanner software travel limit enforcement...\n";
+
+    MockHAL hal;
+    MotionPlanner planner;
+    planner.init(&hal.driver(), &hal.endstop(), &hal.timer(), 100000);
+
+    AxisConfig cfg{};
+    cfg.axis_id = 1;
+    cfg.steps_per_mm = 80.0f;
+    cfg.travel_min_mm = 0.0f;
+    cfg.travel_max_mm = 90.0f;
+    planner.configureAxis(cfg);
+
+    TEST_ASSERT(planner.areSoftLimitsEnabled(), "Soft limits enabled by default");
+
+    // Valid absolute move within [0, 90]
+    TEST_ASSERT(planner.moveToAxis(1, 45.0f, 30.0f), "Move inside [0, 90] accepted");
+
+    // Out-of-bounds absolute move
+    TEST_ASSERT(!planner.moveToAxis(1, 95.0f, 30.0f), "Move > 90 rejected by soft limit");
+    TEST_ASSERT(!planner.moveToAxis(1, -5.0f, 30.0f), "Move < 0 rejected by soft limit");
+
+    // Out-of-bounds jog relative to planned position (45 + 50 = 95 > 90)
+    TEST_ASSERT(!planner.jog(1, 50.0f, 20.0f), "Jog exceeding travel_max rejected");
+    TEST_ASSERT(planner.jog(1, 20.0f, 20.0f), "Jog within limits (45 + 20 = 65) accepted");
+
+    // Disabling soft limits permits out-of-bounds moves
+    planner.setSoftLimitsEnabled(false);
+    TEST_ASSERT(planner.moveToAxis(1, 95.0f, 30.0f), "Move > 90 accepted when soft limits disabled");
+
+    return true;
+}
+
+// 8. homeAll() homes only explicitly configured axes (e.g., 3-axis scanner)
+bool test_planner_home_all_configured_axes() {
+    std::cout << "[TEST] MotionPlanner homeAll() respects configured axes...\n";
+
+    MockHAL hal;
+    MotionPlanner planner;
+    planner.init(&hal.driver(), &hal.endstop(), &hal.timer(), 100000);
+
+    for (uint8_t ax = 0; ax < 3; ++ax) {
+        AxisConfig cfg{};
+        cfg.axis_id = ax;
+        cfg.steps_per_mm = 40.0f;
+        cfg.max_speed_mm_s = 50.0f;
+        cfg.max_accel_mm_s2 = 200.0f;
+        cfg.travel_min_mm = -100.0f;
+        cfg.travel_max_mm = 100.0f;
+        planner.configureAxis(cfg);
+
+        HomingConfig hcfg{};
+        hcfg.sensor_type = HomingSensorType::HALL_ACTIVE_LOW;
+        hcfg.homing_dir = Direction::NEGATIVE;
+        hcfg.fast_speed_mm_s = 20.0f;
+        hcfg.slow_speed_mm_s = 5.0f;
+        hcfg.backoff_distance_mm = 2.0f;
+        hcfg.max_travel_mm = 50.0f;
+        hcfg.debounce_us = 100;
+        planner.getHomingEngine().setConfig(ax, hcfg);
+        hal.endstop().setRawPinState(ax, PinState::HIGH, 0);
+    }
+
+    TEST_ASSERT(planner.homeAll(), "homeAll starts homing sequence");
+    TEST_ASSERT(planner.isHoming(), "Planner is in homing state");
+
+    uint64_t sim_us = 0;
+    for (uint8_t ax = 0; ax < 3; ++ax) {
+        // Trigger fast approach
+        hal.advanceTime(1000);
+        sim_us += 1000;
+        planner.update(sim_us);
+
+        hal.endstop().setRawPinState(ax, PinState::LOW, sim_us);
+        hal.advanceTime(500);
+        sim_us += 500;
+        planner.update(sim_us);
+
+        // Wait for backoff move to finish while releasing switch
+        hal.endstop().setRawPinState(ax, PinState::HIGH, sim_us);
+        for (int k = 0; k < 200 && planner.getStepGenerator().isRunning(); ++k) {
+            hal.advanceTime(2000);
+            sim_us += 2000;
+            planner.update(sim_us);
+        }
+        hal.advanceTime(500);
+        sim_us += 500;
+        planner.update(sim_us);
+
+        // Trigger slow approach
+        hal.endstop().setRawPinState(ax, PinState::LOW, sim_us);
+        hal.advanceTime(500);
+        sim_us += 500;
+        planner.update(sim_us);
+        hal.endstop().setRawPinState(ax, PinState::HIGH, sim_us);
+    }
+
+    TEST_ASSERT(!planner.isHoming(), "Homing finished after 3 configured axes");
+    TEST_ASSERT(planner.getHomingEngine().isAxisHomed(0), "Axis 0 homed");
+    TEST_ASSERT(planner.getHomingEngine().isAxisHomed(1), "Axis 1 homed");
+    TEST_ASSERT(planner.getHomingEngine().isAxisHomed(2), "Axis 2 homed");
+    TEST_ASSERT(!planner.getHomingEngine().isAxisHomed(3), "Unconfigured Axis 3 was not homed");
+
+    return true;
+}
+
 bool run_all_planner_tests() {
     std::cout << "========================================\n";
     std::cout << " RUNNING MOTION PLANNER UNIT TESTS      \n";
@@ -277,6 +403,9 @@ bool run_all_planner_tests() {
     if (!test_planner_multiaxis_synchronized_moves()) return false;
     if (!test_planner_velocity_scaling()) return false;
     if (!test_planner_3axis_scanner_path()) return false;
+    if (!test_tmc2209_crc8_lsb_first()) return false;
+    if (!test_planner_soft_limits()) return false;
+    if (!test_planner_home_all_configured_axes()) return false;
 
     std::cout << "========================================\n";
     std::cout << " ALL MOTION PLANNER TESTS PASSED!       \n";

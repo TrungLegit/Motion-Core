@@ -80,8 +80,11 @@ Configure and build with CMake:
 cmake -B build -G "Ninja" -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 
-# Or flash directly to ESP32-S3 via ESP-IDF / PlatformIO
-idf.py -p COM3 flash monitor
+# Flash scanner firmware to ESP32-S3 via PlatformIO:
+pio run -e esp32s3_scanner -t upload
+
+# Or via ESP-IDF v5.x:
+cd firmware/esp32s3 && idf.py set-target esp32s3 && idf.py -p COM3 flash monitor
 ```
 
 ---
@@ -93,22 +96,23 @@ Once your firmware is running, control it immediately via the included Python SD
 ```python
 from motion_client import ScannerController
 
-# Connect over USB-Serial or Wi-Fi WebSocket
-client = ScannerController(port="COM3", baudrate=115200)
-client.connect()
+# Connect over USB-Serial (or pass mock=True for simulation)
+client = ScannerController()
+client.connect(port="COM3", baudrate=115200)
 
 # Home the machine
 client.home()
 
 # Non-blocking move with S-curve acceleration profile
-client.move_to({"PUMP": 25.0}, feedrate=5.0)
+client.move_to({"A": 45.0, "B": 30.0}, feedrate=25.0)
 
 # Instant emergency stop
 client.emergency_stop()
+client.disconnect()
 ```
 
 Or control via the command line:
 ```bash
 python host-sdk/python/cli/mc_cli.py --port COM3 home
-python host-sdk/python/cli/mc_cli.py --port COM3 move --axis PUMP --pos 25.0
+python host-sdk/python/cli/mc_cli.py --port COM3 move --a 45.0 --b 30.0
 ```

@@ -83,9 +83,19 @@ class ScannerController:
     High-level orchestrator for the 3D scanning rig.
     """
 
-    def __init__(self, transport: Optional[ConnectionTransport] = None):
+    def __init__(
+        self,
+        transport: Optional[ConnectionTransport] = None,
+        scan_radius_mm: float = 150.0,
+        steps_per_deg_a: float = 35.5556,
+        steps_per_deg_b: float = 35.5556,
+        steps_per_mm_z: float = 400.0,
+    ):
         self.conn = MotionConnection(transport or MockTransport())
-        self.exporter = PoseExporter()
+        self.exporter = PoseExporter(default_radius_m=scan_radius_mm / 1000.0)
+        self._steps_per_deg_a = steps_per_deg_a
+        self._steps_per_deg_b = steps_per_deg_b
+        self._steps_per_mm_z = steps_per_mm_z
         self._is_scanning = False
         self._is_paused = False
         self._abort_requested = False
@@ -282,7 +292,11 @@ class ScannerController:
                     "elevation_deg": el,
                     "focus_z_mm": fz
                 },
-                "motor_steps_abs": {"A": int(az * 35.55), "B": int(el * 35.55), "Z": int(fz * 400)},
+                "motor_steps_abs": {
+                    "A": int(round(az * self._steps_per_deg_a)),
+                    "B": int(round(el * self._steps_per_deg_b)),
+                    "Z": int(round(fz * self._steps_per_mm_z)),
+                },
                 "motor_pos_calibrated": {"A_deg": az, "B_deg": el, "Z_mm": fz}
             }
             rec = self.exporter.add_pose(record_data)

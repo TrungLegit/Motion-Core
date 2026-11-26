@@ -14,6 +14,7 @@ let estopActive = false;
 let reqIdCounter = 0;
 let pendingRequests = new Map();
 let currentScanPoses = [];
+let capturedScanPoses = [];
 let scanIndex = 0;
 let isScanning = false;
 
@@ -140,7 +141,7 @@ function updateFibonacciPreview(n_poses) {
     posePointsCloud.geometry.dispose();
   }
 
-  const radius = 0.20; // 200mm scan radius
+  const radius = 0.15; // 150mm scan radius
   const goldenRatio = (1.0 + Math.sqrt(5.0)) / 2.0;
   const goldenAngle = 2.0 * Math.PI * (1.0 - 1.0 / goldenRatio);
   const yMin = Math.sin((5.0 * Math.PI) / 180.0);
@@ -181,7 +182,7 @@ function updateFibonacciPreview(n_poses) {
 }
 
 function update3DCameraPosition(azimuth_deg, elevation_deg, focus_z_mm) {
-  const radius = 0.20 + (focus_z_mm || 0.0) / 1000.0;
+  const radius = 0.15 + (focus_z_mm || 0.0) / 1000.0;
   const theta = (azimuth_deg * Math.PI) / 180.0;
   const phi = (elevation_deg * Math.PI) / 180.0;
 
@@ -213,26 +214,45 @@ function logMessage(msg, type = "") {
 }
 
 function sendRpc(method, params = {}) {
+  sendRpcAsync(method, params).catch(() => {});
+}
+
+function sendRpcAsync(method, params = {}, timeoutMs = 10000) {
   reqIdCounter++;
+  const id = reqIdCounter;
   const payload = {
     jsonrpc: "2.0",
-    id: reqIdCounter,
+    id: id,
     method: method,
     params: params
   };
 
   logMessage(`-> ${method}: ${JSON.stringify(params)}`);
 
-  if (isSimulation) {
-    handleSimulatedRpc(payload);
-    return;
-  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (pendingRequests.has(id)) {
+        pendingRequests.delete(id);
+        reject(new Error(`RPC timeout for ${method}`));
+      }
+    }, timeoutMs);
 
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(payload));
-  } else {
-    logMessage("Cannot send: not connected", "error");
-  }
+    pendingRequests.set(id, { resolve, reject, timer });
+
+    if (isSimulation) {
+      handleSimulatedRpc(payload);
+      return;
+    }
+
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    } else {
+      clearTimeout(timer);
+      pendingRequests.delete(id);
+      logMessage("Cannot send: not connected", "error");
+      reject(new Error("Not connected"));
+    }
+  });
 }
 
 function handleIncomingMessage(text) {
@@ -258,16 +278,28 @@ function handleIncomingMessage(text) {
   }
 
   // Response
-  if (msg.id) {
+  if (msg.id !== undefined && msg.id !== null) {
+    const pending = pendingRequests.get(msg.id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingRequests.delete(msg.id);
+    }
+
     if (msg.error) {
       logMessage(`<- Error ${msg.error.code}: ${msg.error.message}`, "error");
+      if (pending) {
+        pending.reject(new Error(msg.error.message || `RPC error ${msg.error.code}`));
+      }
     } else {
       logMessage(`<- Result: ${JSON.stringify(msg.result)}`);
-      if (msg.result.state) {
+      if (msg.result && msg.result.state) {
         setSystemState(msg.result.state);
       }
-      if (msg.result.pos) {
+      if (msg.result && msg.result.pos) {
         updateTelemetryUI(msg.result);
+      }
+      if (pending) {
+        pending.resolve(msg.result);
       }
     }
   }
@@ -380,6 +412,17 @@ document.addEventListener("DOMContentLoaded", () => {
   // Connection
   const connectBtn = document.getElementById("connect-btn");
   connectBtn.addEventListener("click", () => {
+    if (isConnected) {
+      if (ws) ws.close();
+      ws = null;
+      isConnected = false;
+      isSimulation = false;
+      document.getElementById("status-dot").className = "status-dot";
+      connectBtn.innerText = "Connect";
+      logMessage("[INFO] Disconnected.");
+      return;
+    }
+
     const url = document.getElementById("target-url").value.trim();
     if (url.toLowerCase() === "mock" || url === "") {
       isSimulation = true;
@@ -387,15 +430,6 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("status-dot").className = "status-dot connected";
       connectBtn.innerText = "Disconnect";
       logMessage("[INFO] Connected in Mock/Simulation Mode");
-      return;
-    }
-
-    if (isConnected) {
-      if (ws) ws.close();
-      isConnected = false;
-      document.getElementById("status-dot").className = "status-dot";
-      connectBtn.innerText = "Connect";
-      logMessage("[INFO] Disconnected.");
       return;
     }
 
@@ -412,6 +446,7 @@ document.addEventListener("DOMContentLoaded", () => {
       ws.onmessage = (ev) => handleIncomingMessage(ev.data);
       ws.onclose = () => {
         isConnected = false;
+        ws = null;
         document.getElementById("status-dot").className = "status-dot";
         connectBtn.innerText = "Connect";
         logMessage("[INFO] WebSocket closed.");
@@ -454,32 +489,116 @@ document.addEventListener("DOMContentLoaded", () => {
 
   startScanBtn.addEventListener("click", async () => {
     if (isScanning) return;
-    const poseCount = parseInt(document.getElementById("scan-poses-input").value) || 56;
+    if (!isConnected) {
+      logMessage("[SCAN] Connect to simulator or hardware first.", "error");
+      return;
+    }
+
+    const poseCount = parseInt(document.getElementById("scan-poses-input").value, 10) || 56;
+    const settleMs = Math.max(0, parseInt(document.getElementById("scan-settle-input").value, 10) || 150);
     updateFibonacciPreview(poseCount);
+    capturedScanPoses = [];
     isScanning = true;
     startScanBtn.disabled = true;
     abortScanBtn.disabled = false;
-    logMessage(`[SCAN] Starting automated 3D scan of ${poseCount} poses...`);
+    logMessage(`[SCAN] Starting automated 3D scan of ${poseCount} poses (settle=${settleMs}ms)...`);
 
-    for (let i = 0; i < currentScanPoses.length; ++i) {
-      if (!isScanning) break;
-      const p = currentScanPoses[i];
-      document.getElementById("scan-progress-text").innerText = `Pose ${i + 1} / ${currentScanPoses.length}`;
-      document.getElementById("scan-progress-bar").style.width = `${((i + 1) / currentScanPoses.length) * 100}%`;
+    try {
+      for (let i = 0; i < currentScanPoses.length; ++i) {
+        if (!isScanning || estopActive) break;
+        const p = currentScanPoses[i];
+        document.getElementById("scan-progress-text").innerText = `Pose ${i + 1} / ${currentScanPoses.length}`;
+        document.getElementById("scan-progress-bar").style.width = `${((i + 1) / currentScanPoses.length) * 100}%`;
 
-      // Move to pose
-      sendRpc("axis.move", { axes: { A: p.azimuth_deg, B: p.elevation_deg, Z: p.focus_z_mm } });
-      await new Promise((r) => setTimeout(r, 150));
+        // Move to pose
+        await sendRpcAsync("axis.move", { axes: { A: p.azimuth_deg, B: p.elevation_deg, Z: p.focus_z_mm } });
 
-      // Trigger camera
-      sendRpc("trigger.capture", { settle_ms: 100 });
-      await new Promise((r) => setTimeout(r, 100));
+        if (!isSimulation) {
+          // Poll hardware status until motion finishes
+          while (isScanning && !estopActive) {
+            await new Promise((r) => setTimeout(r, 50));
+            const st = await sendRpcAsync("axis.get_status");
+            if (!st || !st.moving) break;
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+
+        if (!isScanning || estopActive) break;
+
+        // Vibration settling delay
+        await new Promise((r) => setTimeout(r, settleMs));
+
+        // Trigger camera shutter
+        await sendRpcAsync("trigger.capture", { settle_ms: settleMs });
+        capturedScanPoses.push(p);
+      }
+
+      if (isScanning && !estopActive) {
+        logMessage("[SCAN] 3D Scan completed successfully!");
+      }
+    } catch (err) {
+      logMessage(`[SCAN] Aborted due to error: ${err.message}`, "error");
+    } finally {
+      isScanning = false;
+      startScanBtn.disabled = false;
+      abortScanBtn.disabled = true;
+    }
+  });
+
+  // Export PLY button
+  document.getElementById("btn-export-ply").addEventListener("click", () => {
+    const posesToExport = capturedScanPoses.length > 0 ? capturedScanPoses : currentScanPoses;
+    if (!posesToExport || posesToExport.length === 0) {
+      logMessage("[EXPORT] No poses available to export.", "error");
+      return;
     }
 
-    isScanning = false;
-    startScanBtn.disabled = false;
-    abortScanBtn.disabled = true;
-    logMessage("[SCAN] 3D Scan completed successfully!");
+    const lines = [
+      "ply",
+      "format ascii 1.0",
+      "comment Exported from Stepper Motion Core Web Dashboard",
+      `element vertex ${posesToExport.length}`,
+      "property float x",
+      "property float y",
+      "property float z",
+      "property float nx",
+      "property float ny",
+      "property float nz",
+      "property uchar red",
+      "property uchar green",
+      "property uchar blue",
+      "end_header"
+    ];
+
+    for (const p of posesToExport) {
+      const r_m = 0.15 + (p.focus_z_mm || 0.0) / 1000.0;
+      const theta = (p.azimuth_deg * Math.PI) / 180.0;
+      const phi = (p.elevation_deg * Math.PI) / 180.0;
+      const x = r_m * Math.cos(phi) * Math.cos(theta);
+      const y = r_m * Math.cos(phi) * Math.sin(theta);
+      const z = r_m * Math.sin(phi);
+      const len = Math.sqrt(x * x + y * y + z * z) || 1.0;
+      const nx = -x / len;
+      const ny = -y / len;
+      const nz = -z / len;
+      const normEl = Math.max(0.0, Math.min(1.0, p.elevation_deg / 90.0));
+      const cr = Math.round(50 * (1.0 - normEl));
+      const cg = Math.round(200 + 55 * normEl);
+      const cb = Math.round(255 * normEl);
+      lines.push(`${x.toFixed(6)} ${y.toFixed(6)} ${z.toFixed(6)} ${nx.toFixed(6)} ${ny.toFixed(6)} ${nz.toFixed(6)} ${cr} ${cg} ${cb}`);
+    }
+
+    const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "poses.ply";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    logMessage(`[EXPORT] Downloaded poses.ply (${posesToExport.length} viewpoints)`);
   });
 
   abortScanBtn.addEventListener("click", () => {

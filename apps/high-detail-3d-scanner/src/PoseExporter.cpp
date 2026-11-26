@@ -94,13 +94,13 @@ std::string PoseExporter::toMeshLabPly(bool include_frustums, double frustum_sca
 
         // C2: bottom-right
         ss << (c.x + s * fwd_x + hw * rgt_x + hh * dwn_x) << " "
-           << (c.y + s * fwd_y + hw * rgt_y + hh * dwn_x) << " "
-           << (c.z + s * fwd_z + hw * rgt_z + hh * dwn_x) << " 0 200 255\n";
+           << (c.y + s * fwd_y + hw * rgt_y + hh * dwn_y) << " "
+           << (c.z + s * fwd_z + hw * rgt_z + hh * dwn_z) << " 0 200 255\n";
 
         // C3: bottom-left
         ss << (c.x + s * fwd_x - hw * rgt_x + hh * dwn_x) << " "
-           << (c.y + s * fwd_y - hw * rgt_y + hh * dwn_x) << " "
-           << (c.z + s * fwd_z - hw * rgt_z + hh * dwn_x) << " 0 200 255\n";
+           << (c.y + s * fwd_y - hw * rgt_y + hh * dwn_y) << " "
+           << (c.z + s * fwd_z - hw * rgt_z + hh * dwn_z) << " 0 200 255\n";
     }
 
     // Emit faces

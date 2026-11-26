@@ -21,7 +21,7 @@
 
     <div class="connection-bar">
       <span id="status-dot" class="status-dot"></span>
-      <input id="target-url" type="text" class="input-field" value="ws://192.168.4.1:81" placeholder="ws://ip:port or 'mock'" style="width: 200px;">
+      <input id="target-url" type="text" class="input-field" value="ws://127.0.0.1:81" placeholder="ws://127.0.0.1:81 or 'mock'" style="width: 210px;">
       <button id="connect-btn" class="btn">Connect</button>
       <button id="btn-estop" class="btn btn-estop">E-STOP</button>
       <button id="btn-reset" class="btn btn-secondary">Reset</button>
@@ -115,6 +115,7 @@
         <div style="display: flex; gap: 0.5rem; margin-bottom: 0.5rem;">
           <button id="btn-start-scan" class="btn" style="flex: 2; background-color: var(--accent-green);">Start Scan</button>
           <button id="btn-abort-scan" class="btn btn-danger" style="flex: 1;" disabled>Abort</button>
+          <button id="btn-export-ply" class="btn btn-secondary" style="flex: 1;">Export PLY</button>
         </div>
 
         <div style="font-size: 0.8rem; display: flex; justify-content: space-between; color: var(--text-secondary);">

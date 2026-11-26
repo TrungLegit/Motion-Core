@@ -50,12 +50,13 @@ Hệ thống cho phép bạn điều khiển thiết bị thực tế (qua ESP32
 1. **Khởi động**:
    * Nhấp đúp vào file [`launch_dashboard.bat`](launch_dashboard.bat) (hoặc mở trực tiếp [`host-sdk/web-dashboard/index.html`](host-sdk/web-dashboard/index.html) trên trình duyệt).
    * Tự động mở giao diện tại `http://localhost:8000/host-sdk/web-dashboard/index.html`.
+   * *Khi kết nối phần cứng ESP32-S3 qua USB*: chạy thêm [`launch_bridge.bat`](launch_bridge.bat) (nhập cổng COM như `COM3`) rồi kết nối Dashboard tới `ws://127.0.0.1:81`.
 2. **Mô phỏng (Simulation Mode)**:
-   * Chọn kết nối `Mock (Simulator)` và bấm **Connect** $\rightarrow$ Trạng thái chuyển sang `Connected (Simulated)`.
+   * Nhập `mock` vào ô địa chỉ kết nối và bấm **Connect** $\rightarrow$ Trạng thái chuyển sang `Connected in Mock/Simulation Mode`.
    * **3D Visualizer**: Dùng chuột xoay, zoom mô hình 3D bàn xoay và các điểm góc chụp Fibonacci.
    * **Manual Jog**: Bấm các nút để xoay bàn xoay (A), gimbal (B), hoặc trục cữ nét (Z).
-   * **Start Automated Scan**: Nhập số góc chụp (ví dụ `56` hoặc `120`), thời gian chờ chống rung `Settle Delay` (ví dụ `150 ms`), sau đó bấm **Start Automated Scan** để quan sát chu trình quét tự động.
-   * **Export Poses**: Tải về file `poses.ply` để mở trực tiếp trong MeshLab.
+   * **Start Scan**: Nhập số góc chụp (ví dụ `56` hoặc `120`), thời gian chờ chống rung `Settle ms` (ví dụ `150`), sau đó bấm **Start Scan** để quan sát chu trình quét tự động.
+   * **Export PLY**: Bấm nút **Export PLY** để tải về file `poses.ply` mở trực tiếp trong MeshLab.
    * **E-STOP**: Nút đỏ dừng khẩn cấp tức thời $(<10\,\mu\text{s})$.
 
 ---
@@ -132,6 +133,20 @@ ctest --test-dir build --output-on-failure
 
 # 3. Chạy kiểm thử Python SDK (100% Pass)
 python host-sdk/tests/test_sdk.py
+```
+
+### Nạp Firmware Lên ESP32-S3 (Phần Cứng Thật)
+
+```bash
+# Cách 1: PlatformIO (TMC2209 UART hoặc A4988 STEP/DIR)
+pio run -e esp32s3_scanner -t upload
+# Hoặc cho driver A4988 / DRV8825:
+pio run -e esp32s3_scanner_a4988 -t upload
+
+# Cách 2: ESP-IDF v5.x
+cd firmware/esp32s3
+idf.py set-target esp32s3
+idf.py -p COM3 flash monitor
 ```
 
 ---

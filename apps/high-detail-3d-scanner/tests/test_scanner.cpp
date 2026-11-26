@@ -560,6 +560,52 @@ static bool test_pose_exporter_meshlab_ply() {
     TEST_ASSERT(ply_frustums.find("element face 280\n") != std::string::npos, "Frustum PLY has 56 * 5 = 280 faces");
     TEST_ASSERT(ply_frustums.find("property list uchar int vertex_indices\n") != std::string::npos, "Face property list");
 
+    // Verify first frustum's 4 corners form an orthogonal rectangle (guards against dwn_x coordinate typo)
+    std::istringstream fiss(ply_frustums);
+    std::string fline;
+    bool in_verts = false;
+    double vx[5]{}, vy[5]{}, vz[5]{};
+    int vidx = 0;
+    while (std::getline(fiss, fline)) {
+        if (!in_verts) {
+            if (fline == "end_header") in_verts = true;
+            continue;
+        }
+        if (vidx < 5) {
+            std::istringstream vs(fline);
+            int r, g, b;
+            TEST_ASSERT(static_cast<bool>(vs >> vx[vidx] >> vy[vidx] >> vz[vidx] >> r >> g >> b),
+                        "Parse frustum vertex");
+            vidx++;
+        } else {
+            break;
+        }
+    }
+    TEST_ASSERT(vidx == 5, "Parsed all 5 vertices of first frustum");
+
+    auto edge_len = [&](int a, int b) {
+        double dx = vx[a] - vx[b], dy = vy[a] - vy[b], dz = vz[a] - vz[b];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    // C0=1, C1=2, C2=3, C3=4; Apex=0
+    double top_w = edge_len(1, 2);
+    double bot_w = edge_len(4, 3);
+    double right_h = edge_len(2, 3);
+    double left_h = edge_len(1, 4);
+    TEST_ASSERT(std::abs(top_w - bot_w) < 1e-4, "Frustum top and bottom edges must have equal width");
+    TEST_ASSERT(std::abs(right_h - left_h) < 1e-4, "Frustum left and right edges must have equal height");
+
+    double d_apex_c0 = edge_len(0, 1);
+    double d_apex_c2 = edge_len(0, 3);
+    double d_apex_c3 = edge_len(0, 4);
+    TEST_ASSERT(std::abs(d_apex_c0 - d_apex_c2) < 1e-4, "Apex-to-C2 distance must match Apex-to-C0");
+    TEST_ASSERT(std::abs(d_apex_c0 - d_apex_c3) < 1e-4, "Apex-to-C3 distance must match Apex-to-C0");
+
+    double e12x = vx[2] - vx[1], e12y = vy[2] - vy[1], e12z = vz[2] - vz[1];
+    double e23x = vx[3] - vx[2], e23y = vy[3] - vy[2], e23z = vz[3] - vz[2];
+    double dot = e12x * e23x + e12y * e23y + e12z * e23z;
+    TEST_ASSERT(std::abs(dot) < 1e-4, "Frustum image plane corners must be orthogonal");
+
     std::cout << "  [PASS] MeshLab ASCII .ply generated with valid headers, 56 vertices, unit normal vectors, and 3D frustums\n";
     return true;
 }

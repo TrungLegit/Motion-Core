@@ -17,6 +17,7 @@ ESP32S3_HAL::ESP32S3_HAL(const AxisPins pins[MAX_AXES], const UartPins& uart_cfg
     for (uint8_t a = 0; a < MAX_AXES; ++a) {
         axis_pins_[a] = pins[a];
         debouncers_[a].configure(EndstopType::SWITCH_NC, 5000, PullMode::PULL_UP);
+        ihold_irun_cache_[a] = tmc2209::encodeIHoldIRun(8, 16, 10);
     }
 }
 
@@ -139,13 +140,43 @@ void ESP32S3_HAL::togglePin(uint8_t pin) {
     digitalWrite(pin, (cur == PinState::HIGH) ? PinState::LOW : PinState::HIGH);
 }
 
-void ESP32S3_HAL::attachInterrupt(uint8_t pin, GpioInterruptCallback /*cb*/, TriggerEdge /*edge*/) {
-    // Basic wrapper for ESP32 GPIO ISR attachment
-    gpio_install_isr_service(0);
+void ESP32S3_HAL::gpioIsrThunk(void* arg) {
+    // Low-overhead ISR dispatch; callback must be ISR-safe
+    auto* cb = static_cast<GpioInterruptCallback*>(arg);
+    if (cb && *cb) {
+        (*cb)();
+    }
+}
+
+void ESP32S3_HAL::attachInterrupt(uint8_t pin, GpioInterruptCallback cb, TriggerEdge edge) {
+    if (pin >= 64) return;
+    gpio_num_t gpin = static_cast<gpio_num_t>(pin);
+    gpio_int_type_t intr_type = GPIO_INTR_DISABLE;
+    switch (edge) {
+        case TriggerEdge::RISING:  intr_type = GPIO_INTR_POSEDGE; break;
+        case TriggerEdge::FALLING: intr_type = GPIO_INTR_NEGEDGE; break;
+        case TriggerEdge::BOTH:    intr_type = GPIO_INTR_ANYEDGE; break;
+    }
+
+    if (!isr_service_installed_) {
+        esp_err_t err = gpio_install_isr_service(0);
+        if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+            isr_service_installed_ = true;
+        }
+    }
+
+    gpio_isr_callbacks_[pin] = std::move(cb);
+    gpio_set_intr_type(gpin, intr_type);
+    gpio_isr_handler_remove(gpin);
+    gpio_isr_handler_add(gpin, &ESP32S3_HAL::gpioIsrThunk, &gpio_isr_callbacks_[pin]);
 }
 
 void ESP32S3_HAL::detachInterrupt(uint8_t pin) {
-    gpio_isr_handler_remove(static_cast<gpio_num_t>(pin));
+    if (pin >= 64) return;
+    gpio_num_t gpin = static_cast<gpio_num_t>(pin);
+    gpio_set_intr_type(gpin, GPIO_INTR_DISABLE);
+    gpio_isr_handler_remove(gpin);
+    gpio_isr_callbacks_[pin] = nullptr;
 }
 
 void ESP32S3_HAL::setStepPin(uint8_t axis, PinState state) {
@@ -187,11 +218,29 @@ bool ESP32S3_HAL::configureDriver(uint8_t axis, const DriverConfig& cfg) {
         // Generic step/dir mode (A4988 / DRV8825): config stored, no UART register writes needed
         return true;
     }
+
     bool ok = true;
+
+    // Enable UART-controlled microstepping & disable PDN_UART standby function
+    uint32_t gconf = 0;
+    if (!readRegister(axis, tmc2209::REG_GCONF, gconf)) {
+        gconf = 0;
+    }
+    gconf |= tmc2209::GCONF_PDN_DISABLE | tmc2209::GCONF_MSTEP_REG_SELECT | tmc2209::GCONF_MULTISTEP_FILT;
+    if (cfg.stealthchop_enabled) {
+        gconf &= ~tmc2209::GCONF_EN_SPREADCYCLE;
+    } else {
+        gconf |= tmc2209::GCONF_EN_SPREADCYCLE;
+    }
+    ok &= writeRegister(axis, tmc2209::REG_GCONF, gconf);
+
+    // IHOLD_IRUN (0x10) is write-only on TMC2209; encode both fields and cache in RAM
+    uint8_t irun_cs = tmc2209::currentToCS(cfg.run_current_amps, cfg.r_sense);
+    uint8_t ihold_cs = tmc2209::currentToCS(cfg.hold_current_amps, cfg.r_sense);
+    ihold_irun_cache_[axis] = tmc2209::encodeIHoldIRun(ihold_cs, irun_cs, 10);
+    ok &= writeRegister(axis, tmc2209::REG_IHOLD_IRUN, ihold_irun_cache_[axis]);
+
     ok &= setMicrosteps(axis, cfg.microsteps);
-    ok &= setRunCurrent(axis, cfg.run_current_amps);
-    ok &= setHoldCurrent(axis, cfg.hold_current_amps);
-    ok &= setStealthChop(axis, cfg.stealthchop_enabled);
     ok &= setStallGuardThreshold(axis, cfg.stallguard_threshold);
     return ok;
 }
@@ -214,19 +263,15 @@ bool ESP32S3_HAL::setMicrosteps(uint8_t axis, uint16_t microsteps) {
 bool ESP32S3_HAL::setRunCurrent(uint8_t axis, float current_amps) {
     if (axis >= MAX_AXES) return false;
     uint8_t cs = tmc2209::currentToCS(current_amps, driver_configs_[axis].r_sense);
-    uint32_t val = 0;
-    readRegister(axis, tmc2209::REG_IHOLD_IRUN, val);
-    val = (val & ~(0x1Fu << 8)) | (static_cast<uint32_t>(cs & 0x1F) << 8);
-    return writeRegister(axis, tmc2209::REG_IHOLD_IRUN, val);
+    ihold_irun_cache_[axis] = (ihold_irun_cache_[axis] & ~(0x1Fu << 8)) | (static_cast<uint32_t>(cs & 0x1F) << 8);
+    return writeRegister(axis, tmc2209::REG_IHOLD_IRUN, ihold_irun_cache_[axis]);
 }
 
 bool ESP32S3_HAL::setHoldCurrent(uint8_t axis, float current_amps) {
     if (axis >= MAX_AXES) return false;
     uint8_t cs = tmc2209::currentToCS(current_amps, driver_configs_[axis].r_sense);
-    uint32_t val = 0;
-    readRegister(axis, tmc2209::REG_IHOLD_IRUN, val);
-    val = (val & ~0x1Fu) | static_cast<uint32_t>(cs & 0x1F);
-    return writeRegister(axis, tmc2209::REG_IHOLD_IRUN, val);
+    ihold_irun_cache_[axis] = (ihold_irun_cache_[axis] & ~0x1Fu) | static_cast<uint32_t>(cs & 0x1F);
+    return writeRegister(axis, tmc2209::REG_IHOLD_IRUN, ihold_irun_cache_[axis]);
 }
 
 bool ESP32S3_HAL::setStealthChop(uint8_t axis, bool enable) {
@@ -403,6 +448,7 @@ ESP32S3_HAL::ESP32S3_HAL(const AxisPins pins[MAX_AXES], const UartPins& uart_cfg
     for (uint8_t a = 0; a < MAX_AXES; ++a) {
         axis_pins_[a] = pins[a];
         debouncers_[a].configure(EndstopType::SWITCH_NC, 5000, PullMode::PULL_UP);
+        ihold_irun_cache_[a] = tmc2209::encodeIHoldIRun(8, 16, 10);
     }
 }
 
@@ -417,6 +463,7 @@ void ESP32S3_HAL::pinMode(uint8_t /*pin*/, PinMode /*mode*/) {}
 void ESP32S3_HAL::digitalWrite(uint8_t /*pin*/, PinState /*state*/) {}
 PinState ESP32S3_HAL::digitalRead(uint8_t /*pin*/) { return PinState::LOW; }
 void ESP32S3_HAL::togglePin(uint8_t /*pin*/) {}
+void ESP32S3_HAL::gpioIsrThunk(void* /*arg*/) {}
 void ESP32S3_HAL::attachInterrupt(uint8_t /*pin*/, GpioInterruptCallback /*cb*/, TriggerEdge /*edge*/) {}
 void ESP32S3_HAL::detachInterrupt(uint8_t /*pin*/) {}
 

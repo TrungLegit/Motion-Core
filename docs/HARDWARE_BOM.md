@@ -18,6 +18,8 @@ Reference hardware configuration for the **High-Detail 3D Scanner** powered by `
 | **Bearings** | 608ZZ Ball Bearings | 8mm ID x 22mm OD x 7mm Width | 4 | ~10,000 VND / ea | Smooth turntable & elevation pivot |
 | **Optocoupler** | PC817 Phototransistor Module | 4-channel or 1-channel optoisolator | 1 | ~15,000 VND | Shutter trigger galvanic isolation |
 | **Jack** | 2.5mm / 3.5mm Stereo Audio Jack | TRS / TRRS camera shutter remote connector | 1 | ~10,000 VND | Connects to DSLR / Mirrorless remote port |
+| **Decoupling Caps** | Electrolytic Capacitor 100µF / 35V+ | Low-ESR radial capacitor across `VMOT–GND` | 3 | ~5,000 VND / ea | Placed right at each TMC2209/A4988 driver |
+| **Protection** | 5A Fuse + Main Rocker Switch | Inline blade fuse + 24V power switch | 1 | ~20,000 VND | Prevents short-circuit & back-EMF damage |
 
 ---
 
@@ -45,17 +47,18 @@ Reference hardware configuration for the **High-Detail 3D Scanner** powered by `
 ## 3. Wiring Guidelines
 
 ### A. Stepper Driver Wiring
+* **VMOT Protection Capacitor (Critical)**: Solder or mount a **100µF / 35V+ electrolytic capacitor** directly across `VMOT` and `GND` at each stepper driver socket (observe polarity!). Never disconnect motor wires while 24V power is on.
 * **TMC2209 Single-Wire UART Bus**: Connect GPIO 15 (TX) and GPIO 16 (RX) with a $1\text{k}\Omega$ series resistor between TX and RX. Connect RX directly to the `PDN_UART` pin of all 3 TMC2209 drivers. Set MS1/MS2 jumpers for slave addresses:
   * Motor 0 (Azimuth): Address `0` (MS1=GND, MS2=GND)
   * Motor 1 (Elevation): Address `1` (MS1=VIO, MS2=GND)
   * Motor 2 (Focus Z): Address `2` (MS1=GND, MS2=VIO)
-* **A4988 Generic Mode**: If using A4988, connect STEP, DIR, and ENABLE pins directly. Leave UART pins unconnected.
+* **A4988 Generic Mode**: If using A4988, build with `pio run -e esp32s3_scanner_a4988` (sets `-DSCANNER_USE_TMC_UART=0`), connect STEP, DIR, and ENABLE pins directly, and leave UART pins unconnected.
 
 ### B. Endstop & Hall Effect Sensor Wiring
 * **A3144 Hall Sensors**:
-  * Pin 1 (VCC): Connect to 3.3V
-  * Pin 2 (GND): Connect to GND
-  * Pin 3 (OUT): Connect to GPIO (7, 11, or 17). Add a $10\text{k}\Omega$ pull-up resistor to 3.3V if internal pull-up is not used.
+  * Pin 1 (VCC): Connect to **5V** (A3144 datasheet requires **4.5V–24V**; 3.3V is below spec and may fail). *Alternative*: Use 3.3V-rated Hall sensors such as **AH3362** or **SS41F** on 3.3V.
+  * Pin 2 (GND): Connect to GND.
+  * Pin 3 (OUT): Open-collector output — safe for ESP32-S3 3.3V GPIO as long as pull-up goes to **3.3V** (internal `INPUT_PULLUP` or external $10\text{k}\Omega$ to **3.3V**, never to 5V!).
   * *Trigger logic*: Active LOW when a magnet's South pole approaches within 2–5mm.
 * **Mechanical Microswitches**:
   * Wire Common (C) to GND, Normally Closed (NC) to the GPIO pin.
@@ -64,3 +67,26 @@ Reference hardware configuration for the **High-Detail 3D Scanner** powered by `
 * Anode: Connect to GPIO 18 via a $330\Omega$ current-limiting resistor.
 * Cathode: Connect to ESP32 GND.
 * Collector & Emitter: Connect to Camera Shutter Pin and Camera GND on the 2.5mm remote cable. Galvanic isolation guarantees zero risk to your camera circuitry.
+
+---
+
+## 4. Hardware Bring-Up & Flashing Checklist
+
+1. **Flash Firmware to ESP32-S3**:
+   * **PlatformIO**:
+     * TMC2209 mode: `pio run -e esp32s3_scanner -t upload`
+     * A4988 mode: `pio run -e esp32s3_scanner_a4988 -t upload`
+   * **ESP-IDF (v5.x)**:
+     ```bash
+     cd firmware/esp32s3
+     idf.py set-target esp32s3
+     idf.py -p COM3 flash monitor
+     ```
+2. **USB-Only Smoke Test (Before Turning On 24V)**:
+   * Plug ESP32-S3 into PC via USB (24V PSU **OFF**).
+   * Check RPC communication: `python host-sdk/python/cli/mc_cli.py --port COM3 status`
+   * Or start the WebSocket bridge (`launch_bridge.bat`, enter `COM3`) and connect the Web Dashboard to `ws://127.0.0.1:81`.
+3. **24V Power-On & Motion Test**:
+   * Verify `100µF` capacitors and `5A` fuse are installed, then power on 24V.
+   * Test small low-speed jogs (`--deg 5`) and verify endstops trigger via `status` before running `home`.
+   * *Note on E-STOP (GPIO 1)*: If an NC E-STOP button is wired between GPIO 1 and GND at boot, hardware E-STOP monitoring arms automatically and halts immediately if opened. If left unconnected during initial bare-board testing, it auto-arms as soon as GPIO 1 is pulled LOW.
