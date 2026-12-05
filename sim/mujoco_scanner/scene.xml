@@ -1,0 +1,66 @@
+<mujoco model="motion_core_3d_scanner">
+  <compiler angle="radian"/>
+
+  <option integrator="implicitfast" cone="elliptic"/>
+
+  <visual>
+    <global azimuth="135" elevation="-22" offwidth="1280" offheight="720"/>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.55 0.55 0.55" specular="0.15 0.15 0.15"/>
+  </visual>
+
+  <default>
+    <geom condim="6" friction="0.6 0.005 0.002" solref="0.005" density="800"/>
+  </default>
+
+  <asset>
+    <texture type="skybox" colorspace="auto" builtin="gradient" rgb1="0.18 0.25 0.35" rgb2="0.04 0.06 0.1" width="512" height="3072"/>
+    <texture type="2d" colorspace="auto" name="floor_checker" builtin="checker" mark="edge" rgb1="0.16 0.2 0.26" rgb2="0.11 0.14 0.19" markrgb="0.35 0.45 0.55" width="300" height="300"/>
+    <material name="floor_mat" texture="floor_checker" texrepeat="6 6" texuniform="true" reflectance="0.15"/>
+  </asset>
+
+  <worldbody>
+    <geom name="floor" size="0 0 0.05" type="plane" material="floor_mat"/>
+    <light name="key_light" pos="0.4 0.4 0.8" dir="-0.444444 -0.444444 -0.777778" diffuse="0.85 0.85 0.82" type="directional"/>
+    <light name="fill_light" castshadow="false" pos="-0.5 0.3 0.6" dir="0.650945 -0.390567 -0.650945" diffuse="0.45 0.5 0.58" type="directional"/>
+    <body name="scanner_base">
+      <geom name="pedestal_foot" size="0.055 0.035" pos="0 0 0.035" type="cylinder" contype="0" conaffinity="0" rgba="0.1 0.12 0.16 1" mass="0"/>
+      <geom name="gantry_rail_y" size="0.02 0.065 0.012" pos="0 -0.095 0.012" type="box" contype="0" conaffinity="0" rgba="0.12 0.15 0.2 1" mass="0"/>
+      <geom name="gantry_pillar" size="0.018 0.018 0.065" pos="0 -0.145 0.072" type="box" contype="0" conaffinity="0" rgba="0.15 0.18 0.24 1" mass="0"/>
+    </body>
+    <body name="turntable" pos="0 0 0.075">
+      <joint name="axis_a_azimuth" range="-6.28319 6.28319" armature="0.005" damping="0.08"/>
+      <geom name="turntable_platter" size="0.075 0.005" type="cylinder" friction="0.7" rgba="0.14 0.2 0.28 1"/>
+      <geom name="turntable_index_strip" size="0.025 0.003 0.0004" pos="0.045 0 0.0051" type="box" contype="0" conaffinity="0" rgba="0.06 0.72 0.85 1" mass="0"/>
+      <body name="target_object" pos="0 0 0.005">
+        <geom name="obj_base" size="0.034 0.01" pos="0 0 0.01" type="cylinder" friction="0.7" rgba="0.18 0.22 0.28 1"/>
+        <geom name="obj_core_low" size="0.02 0.02 0.016" pos="0 0 0.036" type="box" rgba="0.88 0.85 0.78 1"/>
+        <geom name="obj_core_top" size="0.013 0.014" pos="0 0 0.066" type="cylinder" rgba="0.2 0.65 0.85 1"/>
+        <geom name="obj_fin_red" size="0.008 0.012 0.018" pos="0.023 0.006 0.038" quat="0.981056 0.0186312 0.123275 0.148272" type="box" rgba="0.9 0.24 0.22 1"/>
+        <geom name="obj_fin_green" size="0.009 0.01 0.016" pos="-0.022 -0.008 0.042" quat="0.970943 0.11238 -0.0532911 -0.204452" type="box" rgba="0.18 0.76 0.45 1"/>
+        <geom name="obj_sphere_amber" size="0.011" pos="0.004 0.024 0.045" rgba="0.96 0.72 0.14 1"/>
+        <geom name="obj_cone_purple" size="0.007 0.013" pos="-0.006 -0.023 0.046" quat="0.979807 0.173238 0.0983086 0.0173818" type="capsule" rgba="0.66 0.35 0.88 1"/>
+        <geom name="obj_crown_marker" size="0.009 0.006 0.006" pos="0.005 -0.003 0.084" quat="0.949555 0.132431 0.119647 0.257859" type="box" rgba="0.98 0.42 0.15 1"/>
+        <site name="target_center" size="0.004" pos="0 0 0.045"/>
+      </body>
+    </body>
+    <body name="elevation_gimbal" pos="0 0 0.125">
+      <joint name="axis_b_elevation" range="0 1.5708" armature="0.01" damping="0.15" axis="0 -1 0"/>
+      <geom name="gimbal_pivot_hub" size="0.016 0.012" pos="0 -0.145 0" quat="0.707107 0.707107 0 0" type="cylinder" contype="0" conaffinity="0" rgba="0.22 0.45 0.82 1" mass="0.05"/>
+      <geom name="gimbal_side_arm" size="0.1005 0.01 0.01" pos="0.1005 -0.145 0" type="box" contype="0" conaffinity="0" rgba="0.2 0.25 0.34 1" mass="0.15"/>
+      <geom name="gimbal_cross_bracket" size="0.01 0.0725 0.01" pos="0.201 -0.0725 0" type="box" contype="0" conaffinity="0" rgba="0.2 0.25 0.34 1" mass="0.08"/>
+      <body name="focus_stage" pos="0.171 0 0">
+        <joint name="axis_z_focus" type="slide" range="-0.025 0.025" armature="0.005" damping="0.4" axis="1 0 0"/>
+        <geom name="camera_body" size="0.015 0.02 0.014" pos="0.018 0 0" type="box" contype="0" conaffinity="0" rgba="0.85 0.22 0.22 1" mass="0.1"/>
+        <geom name="camera_lens" size="0.009 0.008" pos="0.001 0 0" quat="0.707107 0 0.707107 0" type="cylinder" contype="0" conaffinity="0" rgba="0.08 0.09 0.11 1" mass="0.02"/>
+        <site name="camera_optical_center" size="0.003"/>
+        <camera name="scanner_cam" quat="0.5 0.5 0.5 0.5"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <general name="act_azimuth" joint="axis_a_azimuth" ctrlrange="-6.28319 6.28319" ctrllimited="true" input="pos" biastype="affine" gainprm="40" biasprm="0 -40 -0.934791"/>
+    <general name="act_elevation" joint="axis_b_elevation" ctrlrange="0 1.5708" ctrllimited="true" input="pos" biastype="affine" gainprm="60" biasprm="0 -60 -2.16042"/>
+    <general name="act_focus_z" joint="axis_z_focus" ctrlrange="-0.025 0.025" ctrllimited="true" input="pos" biastype="affine" gainprm="120" biasprm="0 -120 -7.74597"/>
+  </actuator>
+</mujoco>
