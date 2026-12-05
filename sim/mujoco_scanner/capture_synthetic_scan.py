@@ -10,25 +10,31 @@ MeshLab (.ply), RealityCapture, JSON, and a 4x4 montage preview.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import math
 import os
 import pathlib
+import queue
 import subprocess
 import sys
+import threading
+import time
+from typing import TYPE_CHECKING, Sequence
 
-import mujoco
-import numpy as np
-from PIL import Image
+if TYPE_CHECKING:
+    import numpy as np
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parents[1]
-sys.path.insert(0, str(_THIS_DIR))
-sys.path.insert(0, str(_REPO_ROOT / 'host-sdk' / 'python'))
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+if str(_REPO_ROOT / 'host-sdk' / 'python') not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / 'host-sdk' / 'python'))
 
-import scanner_model
+from kinematics_utils import shortest_angle_diff_deg
 from motion_client.pose_exporter import PoseExporter
-from motion_client.scanner import generate_fibonacci_sphere_poses
+from motion_client.scanner import DEFAULT_SCANNER_KINEMATICS, generate_fibonacci_sphere_poses
 
 
 def _rotmat_to_quat_wxyz(r: np.ndarray) -> tuple[float, float, float, float]:
@@ -66,44 +72,188 @@ def _rotmat_to_quat_wxyz(r: np.ndarray) -> tuple[float, float, float, float]:
     )
 
 
-class CppPlannerVerifier:
-    """Optional bridge to validate moves against high_detail_3d_scanner.exe --rpc-stdio."""
+def resolve_scanner_binary(
+    explicit_path: str | pathlib.Path | None = None,
+    platform: str | None = None,
+    repo_root: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Resolve the C++ scanner binary path across Windows, Linux, and macOS."""
+    if explicit_path is not None and str(explicit_path).strip():
+        return pathlib.Path(explicit_path)
 
-    def __init__(self, exe_path: pathlib.Path):
+    env_path = os.environ.get('MOTION_CORE_SCANNER_BIN', '').strip()
+    if env_path:
+        return pathlib.Path(env_path)
+
+    root = repo_root if repo_root is not None else _REPO_ROOT
+    plat = platform if platform is not None else sys.platform
+    exe_name = 'high_detail_3d_scanner.exe' if plat == 'win32' else 'high_detail_3d_scanner'
+    base_dir = root / 'build' / 'apps' / 'high-detail-3d-scanner'
+
+    candidates = [
+        base_dir / exe_name,
+        base_dir / 'Release' / exe_name,
+        base_dir / 'Debug' / exe_name,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
+class CppPlannerVerifier:
+    """Hardened JSON-RPC stdio bridge to validate moves against the C++ MotionPlanner."""
+
+    def __init__(
+        self,
+        exe_path: pathlib.Path | str | Sequence[str],
+        timeout_s: float = 5.0,
+    ):
+        if isinstance(exe_path, (str, pathlib.Path)):
+            cmd = [str(exe_path), '--rpc-stdio']
+        else:
+            cmd = [str(part) for part in exe_path]
+
+        self.timeout_s = float(timeout_s)
         self.proc = subprocess.Popen(
-            [str(exe_path), '--rpc-stdio'],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            bufsize=1,
         )
         self.req_id = 0
+        self._closed = False
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_tail: deque[str] = deque(maxlen=64)
 
-    def move(self, az: float, el: float, fz: float) -> dict:
+        self._stdout_thread = threading.Thread(
+            target=self._read_stdout, daemon=True, name='CppPlanner-Stdout'
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, daemon=True, name='CppPlanner-Stderr'
+        )
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def __enter__(self) -> 'CppPlannerVerifier':
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _read_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in self.proc.stdout:
+                self._stdout_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            self._stdout_queue.put(None)
+
+    def _drain_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        try:
+            for line in self.proc.stderr:
+                stripped = line.rstrip()
+                if stripped:
+                    self._stderr_tail.append(stripped)
+        except Exception:
+            pass
+
+    def _format_stderr_tail(self) -> str:
+        if not self._stderr_tail:
+            return ''
+        return ' | stderr: ' + ' ; '.join(self._stderr_tail)
+
+    def call(
+        self,
+        method: str,
+        params: dict | None = None,
+        timeout_s: float | None = None,
+    ) -> dict:
+        if self._closed:
+            raise RuntimeError('CppPlannerVerifier is already closed')
+        assert self.proc.stdin is not None
+
         self.req_id += 1
         req = {
             'jsonrpc': '2.0',
             'id': self.req_id,
-            'method': 'axis.move',
-            'params': {'axes': {'A': az, 'B': el, 'Z': fz}, 'profile': 'scurve'},
+            'method': method,
+            'params': params or {},
         }
-        assert self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(json.dumps(req) + '\n')
         self.proc.stdin.flush()
+
+        deadline = time.monotonic() + (self.timeout_s if timeout_s is None else float(timeout_s))
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError('C++ RPC process exited unexpectedly')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"Timed out waiting for JSON-RPC response id={self.req_id} ({method})"
+                    f"{self._format_stderr_tail()}"
+                )
+            try:
+                line = self._stdout_queue.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError(
+                    f"Timed out waiting for JSON-RPC response id={self.req_id} ({method})"
+                    f"{self._format_stderr_tail()}"
+                ) from exc
+
+            if line is None:
+                rc = self.proc.poll()
+                raise RuntimeError(
+                    f"C++ RPC process exited unexpectedly (returncode={rc}){self._format_stderr_tail()}"
+                )
+
             msg = json.loads(line)
             if msg.get('id') == self.req_id:
                 if 'error' in msg:
-                    raise RuntimeError(f"C++ MotionPlanner rejected pose: {msg['error']}")
+                    raise RuntimeError(f"C++ MotionPlanner rejected request: {msg['error']}")
                 return msg.get('result', {})
 
-    def close(self) -> None:
+    def move(self, az: float, el: float, fz: float, timeout_s: float | None = None) -> dict:
+        return self.call(
+            'axis.move',
+            {'axes': {'A': az, 'B': el, 'Z': fz}, 'profile': 'scurve'},
+            timeout_s=timeout_s,
+        )
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        if self._closed:
+            return
+        self._closed = True
+
         if self.proc.stdin:
-            self.proc.stdin.close()
-        self.proc.wait(timeout=5)
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+
+        if self.proc.poll() is None:
+            try:
+                self.proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=1.0)
+
+        for pipe in (self.proc.stdout, self.proc.stderr):
+            if pipe:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        self._stdout_thread.join(timeout=0.5)
+        self._stderr_thread.join(timeout=0.5)
 
 
 def run_synthetic_scan(
@@ -112,9 +262,17 @@ def run_synthetic_scan(
     height: int,
     out_dir: pathlib.Path,
     use_cpp_rpc: bool = False,
+    cpp_binary: str | pathlib.Path | None = None,
+    rpc_timeout_s: float = 5.0,
 ) -> dict:
+    import mujoco
+    import numpy as np
+    from PIL import Image
+    import scanner_model
+
+    kin = DEFAULT_SCANNER_KINEMATICS
     params = scanner_model.ScannerSimParams(
-        scan_radius_m=0.15,
+        scan_radius_m=kin.default_scan_radius_mm / 1000.0,
         fovy_deg=45.0,
         loose_object=False,
         offwidth=max(1280, width),
@@ -127,10 +285,10 @@ def run_synthetic_scan(
 
     cpp_verifier = None
     if use_cpp_rpc:
-        exe_path = _REPO_ROOT / 'build' / 'apps' / 'high-detail-3d-scanner' / 'high_detail_3d_scanner.exe'
+        exe_path = resolve_scanner_binary(explicit_path=cpp_binary)
         if not exe_path.exists():
             raise FileNotFoundError(f'Missing C++ binary at {exe_path}; build with CMake first.')
-        cpp_verifier = CppPlannerVerifier(exe_path)
+        cpp_verifier = CppPlannerVerifier(exe_path, timeout_s=rpc_timeout_s)
 
     poses = generate_fibonacci_sphere_poses(
         n_poses=n_poses,
@@ -175,7 +333,11 @@ def run_synthetic_scan(
                 for _ in range(1000):
                     mujoco.mj_step(model, data)
                     cur_az, cur_el, cur_fz = scanner_model.get_scanner_pose_deg(model, data)
-                    if abs(cur_az - az) < 0.25 and abs(cur_el - el) < 0.25 and abs(cur_fz - fz) < 0.1:
+                    if (
+                        abs(shortest_angle_diff_deg(az, cur_az)) < 0.25
+                        and abs(cur_el - el) < 0.25
+                        and abs(cur_fz - fz) < 0.1
+                    ):
                         break
                 for _ in range(int(0.10 / dt)):
                     mujoco.mj_step(model, data)
@@ -186,17 +348,20 @@ def run_synthetic_scan(
 
                 frame_id = idx + 1
                 image_name = f'frame_{frame_id:04d}.jpg'
-                Image.fromarray(rgb).save(images_dir / image_name, quality=92)
+                pil_img = Image.fromarray(rgb)
+                pil_img.save(images_dir / image_name, quality=92)
 
                 if idx % preview_stride == 0 and len(preview_thumbs) < 16:
-                    preview_thumbs.append(Image.fromarray(rgb).resize((width // 2, height // 2)))
+                    preview_thumbs.append(pil_img.resize((width // 2, height // 2)))
 
                 # Extract exact ground-truth extrinsics in target object frame
                 c_w = data.cam_xpos[cam_id].copy()
                 r_cam_gl_w = data.cam_xmat[cam_id].reshape(3, 3).copy()
                 p_obj_w = data.xpos[obj_body_id].copy()
                 r_obj_w = data.xmat[obj_body_id].reshape(3, 3).copy()
-                obj_center_w = p_obj_w + r_obj_w @ np.array([0.0, 0.0, scanner_model.TARGET_CENTER_Z - scanner_model.PLATTER_TOP_Z])
+                obj_center_w = p_obj_w + r_obj_w @ np.array(
+                    [0.0, 0.0, scanner_model.TARGET_CENTER_Z - scanner_model.PLATTER_TOP_Z]
+                )
 
                 c_obj = r_obj_w.T @ (c_w - obj_center_w)
                 # Convert OpenGL camera (+X right, +Y up, -Z forward) -> COLMAP (+X right, +Y down, +Z forward)
@@ -204,16 +369,18 @@ def run_synthetic_scan(
                 r_cw = (r_obj_w.T @ r_cam_colmap_w).T
                 t_cw = -r_cw @ c_obj
                 qw, qx, qy, qz = _rotmat_to_quat_wxyz(r_cw)
-                colmap_records.append((frame_id, qw, qx, qy, qz, float(t_cw[0]), float(t_cw[1]), float(t_cw[2]), image_name))
+                colmap_records.append(
+                    (frame_id, qw, qx, qy, qz, float(t_cw[0]), float(t_cw[1]), float(t_cw[2]), image_name)
+                )
 
                 exporter.add_pose({
                     'frame_id': frame_id,
                     'image_file': image_name,
                     'pose': {'azimuth_deg': az, 'elevation_deg': el, 'focus_z_mm': fz},
                     'motor_steps_abs': {
-                        'A': int(round(az * (200.0 * 16.0 * 4.0 / 360.0))),
-                        'B': int(round(el * (200.0 * 16.0 * 4.0 / 360.0))),
-                        'Z': int(round(fz * (200.0 * 16.0 / 8.0))),
+                        'A': int(round(az * kin.azimuth_steps_per_deg)),
+                        'B': int(round(el * kin.elevation_steps_per_deg)),
+                        'Z': int(round(fz * kin.focus_steps_per_mm)),
                     },
                     'motor_pos_calibrated': {'A_deg': az, 'B_deg': el, 'Z_mm': fz},
                 })
@@ -262,7 +429,9 @@ def main() -> None:
     parser.add_argument('--width', type=int, default=640, help='Image width in px (default: 640)')
     parser.add_argument('--height', type=int, default=480, help='Image height in px (default: 480)')
     parser.add_argument('--out-dir', default='build/mujoco_scan_demo', help='Output directory')
-    parser.add_argument('--use-cpp-rpc', action='store_true', help='Verify poses via high_detail_3d_scanner.exe --rpc-stdio')
+    parser.add_argument('--use-cpp-rpc', action='store_true', help='Verify poses via C++ scanner --rpc-stdio')
+    parser.add_argument('--cpp-binary', default=None, help='Optional path override for high_detail_3d_scanner binary')
+    parser.add_argument('--rpc-timeout', type=float, default=5.0, help='JSON-RPC timeout in seconds (default: 5.0)')
     args = parser.parse_args()
 
     out_path = pathlib.Path(args.out_dir)
@@ -275,6 +444,8 @@ def main() -> None:
         height=args.height,
         out_dir=out_path,
         use_cpp_rpc=args.use_cpp_rpc,
+        cpp_binary=args.cpp_binary,
+        rpc_timeout_s=args.rpc_timeout,
     )
     print(json.dumps(summary, indent=2))
 

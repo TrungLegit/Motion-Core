@@ -3,6 +3,7 @@ High-Level 3D Scanner Controller and Automated Scan Orchestrator.
 Manages connection, homing, jog, Fibonacci sphere scan path execution, and pose logging.
 """
 
+from dataclasses import dataclass
 import logging
 import math
 import threading
@@ -13,6 +14,36 @@ from .connection import ConnectionTransport, MockTransport, MotionConnection, Se
 from .pose_exporter import PoseExporter, ScanPose
 
 logger = logging.getLogger("motion_client.scanner")
+
+
+@dataclass(frozen=True)
+class ScannerKinematicsConfig:
+    """
+    Canonical mechanical kinematics matching apps/high-detail-3d-scanner/include/ScannerKinematics.hpp.
+    Centralized here so Host SDK, CLI, and MuJoCo simulation share one source of truth.
+    """
+
+    motor_full_steps_per_rev: float = 200.0
+    microsteps: float = 16.0
+    azimuth_gear_ratio: float = 4.0
+    elevation_gear_ratio: float = 4.0
+    focus_lead_screw_pitch_mm: float = 8.0
+    default_scan_radius_mm: float = 150.0
+
+    @property
+    def azimuth_steps_per_deg(self) -> float:
+        return (self.motor_full_steps_per_rev * self.microsteps * self.azimuth_gear_ratio) / 360.0
+
+    @property
+    def elevation_steps_per_deg(self) -> float:
+        return (self.motor_full_steps_per_rev * self.microsteps * self.elevation_gear_ratio) / 360.0
+
+    @property
+    def focus_steps_per_mm(self) -> float:
+        return (self.motor_full_steps_per_rev * self.microsteps) / self.focus_lead_screw_pitch_mm
+
+
+DEFAULT_SCANNER_KINEMATICS = ScannerKinematicsConfig()
 
 
 def generate_fibonacci_sphere_poses(
@@ -86,10 +117,10 @@ class ScannerController:
     def __init__(
         self,
         transport: Optional[ConnectionTransport] = None,
-        scan_radius_mm: float = 150.0,
-        steps_per_deg_a: float = 35.5556,
-        steps_per_deg_b: float = 35.5556,
-        steps_per_mm_z: float = 400.0,
+        scan_radius_mm: float = DEFAULT_SCANNER_KINEMATICS.default_scan_radius_mm,
+        steps_per_deg_a: float = DEFAULT_SCANNER_KINEMATICS.azimuth_steps_per_deg,
+        steps_per_deg_b: float = DEFAULT_SCANNER_KINEMATICS.elevation_steps_per_deg,
+        steps_per_mm_z: float = DEFAULT_SCANNER_KINEMATICS.focus_steps_per_mm,
     ):
         self.conn = MotionConnection(transport or MockTransport())
         self.exporter = PoseExporter(default_radius_m=scan_radius_mm / 1000.0)

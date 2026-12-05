@@ -4,13 +4,18 @@ Unit tests for host-sdk motion_client Python package.
 
 import math
 import os
+import pathlib
 import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "python")))
+_TESTS_DIR = pathlib.Path(__file__).resolve().parent
+_REPO_ROOT = _TESTS_DIR.parents[1]
+sys.path.insert(0, str(_REPO_ROOT / "host-sdk" / "python"))
+sys.path.insert(0, str(_REPO_ROOT / "sim" / "mujoco_scanner"))
 
 from motion_client import (
+    DEFAULT_SCANNER_KINEMATICS,
     CameraExtrinsics,
     JsonRpcError,
     MockTransport,
@@ -21,6 +26,8 @@ from motion_client import (
     generate_uniform_grid_poses,
     solve_spherical_extrinsics,
 )
+from kinematics_utils import shortest_angle_diff_deg, step_trapezoidal_axis
+from capture_synthetic_scan import CppPlannerVerifier, resolve_scanner_binary
 
 
 class TestConnection(unittest.TestCase):
@@ -149,6 +156,85 @@ class TestScannerController(unittest.TestCase):
             self.assertEqual(poses[0].motor_steps_abs["Z"], 1200)
         finally:
             scanner.disconnect()
+
+
+class TestKinematicsAndUtils(unittest.TestCase):
+    def test_shortest_angle_diff_wraparound(self):
+        self.assertAlmostEqual(shortest_angle_diff_deg(0.1, 359.9), 0.2, places=6)
+        self.assertAlmostEqual(shortest_angle_diff_deg(359.9, 0.1), -0.2, places=6)
+        self.assertAlmostEqual(shortest_angle_diff_deg(360.0, 0.0), 0.0, places=6)
+        self.assertAlmostEqual(shortest_angle_diff_deg(-10.0, 350.0), 0.0, places=6)
+        self.assertAlmostEqual(shortest_angle_diff_deg(180.0, 0.0), -180.0, places=6)
+
+    def test_acceleration_limited_ramp(self):
+        pos, vel = 0.0, 0.0
+        target = 45.0
+        max_vel = 60.0
+        max_accel = 300.0
+        dt = 0.002
+        for _ in range(1000):
+            prev_vel = vel
+            pos, vel = step_trapezoidal_axis(pos, vel, target, max_vel, max_accel, dt)
+            self.assertLessEqual(abs(vel), max_vel + 1e-6)
+            self.assertLessEqual(abs(vel - prev_vel) / dt, max_accel + 1e-4)
+            if pos == target and vel == 0.0:
+                break
+        self.assertAlmostEqual(pos, target, places=4)
+        self.assertAlmostEqual(vel, 0.0, places=4)
+
+    def test_centralized_kinematics_defaults(self):
+        scanner = ScannerController()
+        self.assertAlmostEqual(scanner._steps_per_deg_a, DEFAULT_SCANNER_KINEMATICS.azimuth_steps_per_deg, places=6)
+        self.assertAlmostEqual(scanner._steps_per_deg_b, DEFAULT_SCANNER_KINEMATICS.elevation_steps_per_deg, places=6)
+        self.assertAlmostEqual(scanner._steps_per_mm_z, DEFAULT_SCANNER_KINEMATICS.focus_steps_per_mm, places=6)
+
+
+class TestCppPlannerVerifier(unittest.TestCase):
+    def test_resolve_scanner_binary_cross_platform(self):
+        win_path = resolve_scanner_binary(platform="win32", repo_root=pathlib.Path("/tmp/repo"))
+        self.assertTrue(str(win_path).endswith("high_detail_3d_scanner.exe"))
+
+        linux_path = resolve_scanner_binary(platform="linux", repo_root=pathlib.Path("/tmp/repo"))
+        self.assertTrue(str(linux_path).endswith("high_detail_3d_scanner"))
+        self.assertFalse(str(linux_path).endswith(".exe"))
+
+        explicit = resolve_scanner_binary(explicit_path="/custom/bin/scanner")
+        self.assertEqual(explicit, pathlib.Path("/custom/bin/scanner"))
+
+        prev_env = os.environ.get("MOTION_CORE_SCANNER_BIN")
+        try:
+            os.environ["MOTION_CORE_SCANNER_BIN"] = "/env/bin/scanner"
+            self.assertEqual(resolve_scanner_binary(), pathlib.Path("/env/bin/scanner"))
+        finally:
+            if prev_env is None:
+                os.environ.pop("MOTION_CORE_SCANNER_BIN", None)
+            else:
+                os.environ["MOTION_CORE_SCANNER_BIN"] = prev_env
+
+    def test_noisy_stderr_no_deadlock_and_clean_exit(self):
+        script = (
+            "import sys, json\n"
+            "sys.stderr.write(('WARN ' * 2000) + '\\n'); sys.stderr.flush()\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    sys.stderr.write('diag ' + str(req['id']) + '\\n'); sys.stderr.flush()\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'queued':True}}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with CppPlannerVerifier([sys.executable, "-c", script], timeout_s=2.0) as verifier:
+            res = verifier.move(45.0, 30.0, 0.0)
+            self.assertTrue(res.get("queued"))
+        self.assertIsNotNone(verifier.proc.poll())
+
+    def test_timeout_and_forced_shutdown(self):
+        script = "import time\nwhile True:\n    time.sleep(0.5)\n"
+        verifier = CppPlannerVerifier([sys.executable, "-c", script], timeout_s=0.2)
+        try:
+            with self.assertRaises(TimeoutError):
+                verifier.move(10.0, 20.0, 0.0, timeout_s=0.2)
+        finally:
+            verifier.close(timeout_s=0.2)
+        self.assertIsNotNone(verifier.proc.poll())
 
 
 if __name__ == "__main__":

@@ -7,11 +7,11 @@ import os
 import pathlib
 import sys
 
+from kinematics_utils import shortest_angle_diff_deg, step_trapezoidal_axis
 import messages as user_messages
 import mujoco
 from mujoco.studio import messages
 from mujoco.studio import plugin
-import numpy as np
 import scanner_model
 
 # Import Motion-Core's Fibonacci pose generator when available
@@ -60,6 +60,17 @@ class ScannerSimPlugin(plugin.SimPlugin):
     cmd_elevation_deg: float = 30.0
     cmd_focus_z_mm: float = 0.0
 
+    vel_azimuth_deg_s: float = 0.0
+    vel_elevation_deg_s: float = 0.0
+    vel_focus_z_mm_s: float = 0.0
+
+    max_vel_a_deg_s: float = 60.0
+    max_accel_a_deg_s2: float = 300.0
+    max_vel_b_deg_s: float = 45.0
+    max_accel_b_deg_s2: float = 200.0
+    max_vel_z_mm_s: float = 20.0
+    max_accel_z_mm_s2: float = 250.0
+
     scanning: bool = False
     pose_index: int = 0
     scan_poses: list = []
@@ -80,6 +91,13 @@ class ScannerSimPlugin(plugin.SimPlugin):
         self.spec = self._build_current_spec()
         self.handle.set_model(self.spec)
         return True
+
+    @messages.handler
+    def on_post_model(self, event: messages.PostModelEvent) -> None:
+        if float(event.data.time) == 0.0:
+            self.vel_azimuth_deg_s = 0.0
+            self.vel_elevation_deg_s = 0.0
+            self.vel_focus_z_mm_s = 0.0
 
     @messages.handler
     def on_hot_reload(self, event: messages.HotReloadEvent) -> None:
@@ -142,14 +160,31 @@ class ScannerSimPlugin(plugin.SimPlugin):
         model, data = event.model, event.data
         dt = float(model.opt.timestep)
 
-        # Rate-limit axis commands to realistic stepper velocities (60 deg/s, 45 deg/s, 20 mm/s)
-        max_da = 60.0 * dt
-        max_db = 45.0 * dt
-        max_dz = 20.0 * dt
-
-        self.cmd_azimuth_deg += float(np.clip(self.target_azimuth_deg - self.cmd_azimuth_deg, -max_da, max_da))
-        self.cmd_elevation_deg += float(np.clip(self.target_elevation_deg - self.cmd_elevation_deg, -max_db, max_db))
-        self.cmd_focus_z_mm += float(np.clip(self.target_focus_z_mm - self.cmd_focus_z_mm, -max_dz, max_dz))
+        # Acceleration-limited trapezoidal ramps matching C++ MotionPlanner limits
+        self.cmd_azimuth_deg, self.vel_azimuth_deg_s = step_trapezoidal_axis(
+            self.cmd_azimuth_deg,
+            self.vel_azimuth_deg_s,
+            self.target_azimuth_deg,
+            self.max_vel_a_deg_s,
+            self.max_accel_a_deg_s2,
+            dt,
+        )
+        self.cmd_elevation_deg, self.vel_elevation_deg_s = step_trapezoidal_axis(
+            self.cmd_elevation_deg,
+            self.vel_elevation_deg_s,
+            self.target_elevation_deg,
+            self.max_vel_b_deg_s,
+            self.max_accel_b_deg_s2,
+            dt,
+        )
+        self.cmd_focus_z_mm, self.vel_focus_z_mm_s = step_trapezoidal_axis(
+            self.cmd_focus_z_mm,
+            self.vel_focus_z_mm_s,
+            self.target_focus_z_mm,
+            self.max_vel_z_mm_s,
+            self.max_accel_z_mm_s2,
+            dt,
+        )
 
         act_a = model.actuator('act_azimuth').id
         act_b = model.actuator('act_elevation').id
@@ -165,10 +200,15 @@ class ScannerSimPlugin(plugin.SimPlugin):
         dt = float(model.opt.timestep)
         az, el, fz = scanner_model.get_scanner_pose_deg(model, data)
 
-        err_a = abs(self.target_azimuth_deg - az)
+        err_a = abs(shortest_angle_diff_deg(self.target_azimuth_deg, az))
         err_b = abs(self.target_elevation_deg - el)
         err_z = abs(self.target_focus_z_mm - fz)
-        settled = (err_a < 0.6) and (err_b < 0.6) and (err_z < 0.25)
+        vel_settled = (
+            abs(self.vel_azimuth_deg_s) < 1.0
+            and abs(self.vel_elevation_deg_s) < 1.0
+            and abs(self.vel_focus_z_mm_s) < 0.5
+        )
+        settled = (err_a < 0.6) and (err_b < 0.6) and (err_z < 0.25) and vel_settled
 
         if self.scanning and self.scan_poses:
             if settled:
